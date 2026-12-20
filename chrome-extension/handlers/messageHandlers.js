@@ -6,7 +6,7 @@
 
 import { getNodeAppStatus, configureNodeAppProxy, stopNodeAppProxy } from '../utils/nodeApi.js';
 import { setChromeProxy, setSiteSpecificProxy, clearChromeProxy, getChromeProxyStatus } from '../utils/proxyManager.js';
-import { saveProxyStatus } from '../utils/storage.js';
+import { saveProxyStatus, getProxyStatus } from '../utils/storage.js';
 import { updateBadgeForCurrentTab } from '../utils/badgeManager.js';
 import { getInstanceId } from '../utils/instanceId.js';
 
@@ -44,7 +44,7 @@ export async function handleConnectProxy(data, sendResponse) {
         statusMessage = `Proxy connected for ${targetDomain} only.`;
       }
       
-      // Save connection status to sync storage
+      // Save connection status to local storage (instance-isolated)
       await saveProxyStatus(
         'connected',
         upstreamProxyUrl,
@@ -53,7 +53,7 @@ export async function handleConnectProxy(data, sendResponse) {
         localProxyAddress
       );
       
-      updateBadgeForCurrentTab();
+      await updateBadgeForCurrentTab();
       sendResponse({
         success: true,
         message: statusMessage,
@@ -78,8 +78,9 @@ export async function handleDisconnectProxy(sendResponse) {
     // Other extension instances keep their sessions running.
     await stopNodeAppProxy();
     
-    // Save disconnected status to sync storage
+    // Save disconnected status to local storage (instance-isolated)
     await saveProxyStatus('disconnected', null, false, null, null);
+    await updateBadgeForCurrentTab();
     
     sendResponse({ success: true, message: 'Proxy disconnected for this extension instance.' });
   } catch (error) {
@@ -107,6 +108,33 @@ export async function handleGetInstanceId(sendResponse) {
   }
 }
 
+export async function handleRefreshBadge(sendResponse) {
+  try {
+    await updateBadgeForCurrentTab();
+    sendResponse({ success: true });
+  } catch (error) {
+    sendResponse({ success: false, message: error.message });
+  }
+}
+
+export async function handleApplyBypassList(sendResponse) {
+  try {
+    const status = await getProxyStatus();
+    if (
+      status.currentProxyStatus === 'connected' &&
+      !status.siteSpecificMode &&
+      status.localProxyAddress
+    ) {
+      await setChromeProxy(status.localProxyAddress);
+    }
+    await updateBadgeForCurrentTab();
+    sendResponse({ success: true });
+  } catch (error) {
+    console.error('Error re-applying bypass list:', error);
+    sendResponse({ success: false, message: error.message });
+  }
+}
+
 // Main message listener
 export function setupMessageHandlers() {
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -126,6 +154,12 @@ export function setupMessageHandlers() {
           break;
         case "getInstanceId":
           await handleGetInstanceId(sendResponse);
+          break;
+        case "refreshBadge":
+          await handleRefreshBadge(sendResponse);
+          break;
+        case "applyBypassList":
+          await handleApplyBypassList(sendResponse);
           break;
         default:
           sendResponse({ success: false, message: `Unknown action: ${request.action}` });

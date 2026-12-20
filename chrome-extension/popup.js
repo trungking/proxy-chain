@@ -20,7 +20,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const currentSiteDomainSpan = document.getElementById('current-site-domain');
 
   // Proxy list
-  const proxyListSelect = document.getElementById('proxy-list-select');
+  const proxyListEl = document.getElementById('proxy-list');
 
   // Status display
   const nodeAppStatusSpan = document.getElementById('node-app-status');
@@ -42,6 +42,20 @@ document.addEventListener('DOMContentLoaded', () => {
   let displayedNodeUpstreamUrl = null; // Stores the upstream URL as reported by Node.js app's /status
   let configuredProxyUrlInPopup = null; // Stores the URL the popup believes it has configured
   let isInitialLoad = true; // Flag to help with initial sync
+  let selectedProxyIndex = -1; // Currently selected index in the proxy list
+  let currentProxies = []; // Cached list of proxies currently rendered
+  let lastSavedProxiesSnapshot = null; // Used to avoid clobbering UI on own storage writes
+  let proxyWriteQueue = Promise.resolve(); // Serializes storage writes to prevent race conditions
+  let dragState = null; // Active pointer drag state
+  let autoScrollFrameId = null; // Active auto-scroll animation frame ID
+  let currentSiteDomain = null; // Current active tab HTTP(S) domain for site-specific mode
+  let lastSavedBypassListSnapshot = null; // Avoid redundant background re-apply calls
+
+  function enqueueProxyOp(fn) {
+    const run = proxyWriteQueue.then(fn, fn);
+    proxyWriteQueue = run.catch(() => {});
+    return run;
+  }
 
   function showUIMessage(message, type = 'info') {
     // alert(message); // Alerts removed as per user request
@@ -63,24 +77,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  function getSyncItemByteSize(key, value) {
+    return new TextEncoder().encode(key + JSON.stringify(value)).length;
+  }
+
+  function isValidPort(port) {
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  function safeDecodeURIComponent(value) {
+    if (!value) return '';
+    try {
+      return decodeURIComponent(value);
+    } catch (_) {
+      return value;
+    }
+  }
+
   async function saveProxies(proxies) {
     const storage = await getActiveStorage();
     
     return new Promise((resolve, reject) => {
       try {
-        // Check size limits for sync storage
-        const proxyData = JSON.stringify({ savedProxies: proxies });
         const isSyncStorage = (storage === chrome.storage.sync);
-        
-        if (isSyncStorage && proxyData.length > 100000) { // Chrome sync storage has a limit of ~100KB per item
-          console.warn("Proxy list is too large for sync storage! Size: " + proxyData.length + " bytes");
-          showUIMessage("Warning: Proxy list is too large for sync. Some items may not be saved.", "warning");
-          // Trim the proxy list to fit by removing oldest entries first
-          while (JSON.stringify({ savedProxies: proxies }).length > 90000 && proxies.length > 1) {
-            proxies.shift(); // Remove the oldest entry
-          }
+        const perItemQuota = (chrome.storage.sync && chrome.storage.sync.QUOTA_BYTES_PER_ITEM) || 8192;
+        const itemByteSize = getSyncItemByteSize('savedProxies', proxies);
+
+        if (isSyncStorage && itemByteSize > perItemQuota) {
+          const msg = `Proxy list exceeds Chrome Sync per-item limit (${itemByteSize}/${perItemQuota} bytes). Disable Browser Sync in Settings to store more proxies.`;
+          console.warn(msg);
+          showUIMessage(msg, 'warning');
+          reject(new Error(msg));
+          return;
         }
         
+        lastSavedProxiesSnapshot = JSON.stringify(proxies);
         storage.set({ savedProxies: proxies }, () => {
           if (chrome.runtime.lastError) {
             console.error("Error saving to storage:", chrome.runtime.lastError);
@@ -108,14 +139,15 @@ document.addEventListener('DOMContentLoaded', () => {
       return null;
     }
     
-    if (!proxy.type || proxy.port === undefined) {
+    if (!proxy.type || proxy.port === undefined || proxy.port === null) {
       console.error('Invalid proxy object for URL building:', proxy);
       return null;
     }
     
-    // Make sure port is a number
-    const port = parseInt(proxy.port);
-    if (isNaN(port)) {
+    // Validate port strictly within 1..65535
+    const portStr = String(proxy.port).trim();
+    const port = /^\d+$/.test(portStr) ? Number(portStr) : NaN;
+    if (!isValidPort(port)) {
       console.error('Invalid port in proxy config:', proxy.port);
       return null;
     }
@@ -128,10 +160,12 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       authString += '@';
     }
-    return `${proxy.type.toLowerCase()}://${authString}${proxy.host}:${port}`;
+    return `${proxy.type.toLowerCase()}://${authString}${proxy.host.trim()}:${port}`;
   }
 
-  function parseProxyUrl(url) {
+  function parseProxyUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    const url = rawUrl.trim();
     if (!url) return null;
     let parsed = null;
 
@@ -165,14 +199,19 @@ document.addEventListener('DOMContentLoaded', () => {
         let parsedType = typeFromMatch ? typeFromMatch.toLowerCase() : 'socks5';
         if (parsedType === 'socks') parsedType = 'socks5';
         // We don't explicitly support socks4 in the UI type dropdown, so default to socks5 or keep http/s
-        if (parsedType === 'socks4') parsedType = 'socks5'; 
+        if (parsedType === 'socks4') parsedType = 'socks5';
+
+        const parsedPort = groupPort
+          ? Number(groupPort)
+          : (parsedType === 'http' ? 80 : parsedType === 'https' ? 443 : 1080);
+        if (!isValidPort(parsedPort)) return null;
 
         parsed = {
             type: parsedType,
             host: groupHost,
-            port: groupPort ? parseInt(groupPort) : (parsedType === 'http' ? 80 : parsedType === 'https' ? 443 : 1080),
-            username: groupUsername || '',
-            password: groupPassword || '',
+            port: parsedPort,
+            username: safeDecodeURIComponent(groupUsername),
+            password: safeDecodeURIComponent(groupPassword),
             name: groupHost, // Default name to host
         };
     } else {
@@ -201,7 +240,51 @@ document.addEventListener('DOMContentLoaded', () => {
     updateConnectButtonState(); // Update button state after paste/parse attempt
   });
 
+  const formInputs = [
+    proxyNameInput,
+    proxyTypeSelect,
+    proxyHostInput,
+    proxyPortInput,
+    proxyUsernameInput,
+    proxyPasswordInput,
+  ];
+
+  function clearPendingAutoSaveTimers() {
+    formInputs.forEach((input) => {
+      clearTimeout(input.saveTimeout);
+    });
+  }
+
+  function formatProxyLabel(proxy) {
+    const hostDisplay = proxy.host || '[empty]';
+    const portDisplay = proxy.port || '0';
+    return `${proxy.name} (${proxy.type}://${hostDisplay}:${portDisplay})`;
+  }
+
+  function createDragHandleSvg() {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('width', '10');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('viewBox', '0 0 10 14');
+    svg.setAttribute('fill', 'currentColor');
+    const dots = [
+      [3, 3], [7, 3],
+      [3, 7], [7, 7],
+      [3, 11], [7, 11],
+    ];
+    dots.forEach(([cx, cy]) => {
+      const circle = document.createElementNS(svgNS, 'circle');
+      circle.setAttribute('cx', String(cx));
+      circle.setAttribute('cy', String(cy));
+      circle.setAttribute('r', '1.15');
+      svg.appendChild(circle);
+    });
+    return svg;
+  }
+
   function clearForm() {
+    clearPendingAutoSaveTimers();
     pasteProxyUrlInput.value = '';
     editingProxyIndexInput.value = '-1';
     proxyNameInput.value = '';
@@ -210,72 +293,477 @@ document.addEventListener('DOMContentLoaded', () => {
     proxyPortInput.value = '';
     proxyUsernameInput.value = '';
     proxyPasswordInput.value = '';
-    if (proxyListSelect.options.length > 0 && proxyListSelect.value === "") {
-      if (proxyListSelect.options.length > 0) proxyListSelect.value = "0";
-    } else if (proxyListSelect.options.length === 0) {
-      proxyListSelect.value = null;
+    if (currentProxies.length === 0) {
+      selectedProxyIndex = -1;
     }
-    deleteSelectedBtn.disabled = (proxyListSelect.value === "" || proxyListSelect.value === null || proxyListSelect.options.length === 0);
+    deleteSelectedBtn.disabled = (selectedProxyIndex < 0 || currentProxies.length === 0);
     updateConnectButtonState();
+  }
+
+  function loadProxyIntoForm(index, proxies = currentProxies) {
+    clearPendingAutoSaveTimers();
+    const proxy = proxies[index];
+    if (proxy) {
+      editingProxyIndexInput.value = index.toString();
+      proxyNameInput.value = proxy.name;
+      proxyTypeSelect.value = proxy.type;
+      proxyHostInput.value = proxy.host;
+      proxyPortInput.value = proxy.port;
+      proxyUsernameInput.value = proxy.username || '';
+      proxyPasswordInput.value = proxy.password || '';
+
+      // Also update the full proxy URL field
+      const fullUrl = buildProxyUrl(proxy);
+      pasteProxyUrlInput.value = fullUrl || '';
+
+      deleteSelectedBtn.disabled = false;
+      updateConnectButtonState();
+    } else {
+      clearForm();
+    }
+  }
+
+  function renderProxyList(proxies, indexToSelect = selectedProxyIndex, { scrollSelected = false } = {}) {
+    if (dragState) {
+      cleanupDrag();
+    }
+    currentProxies = Array.isArray(proxies) ? proxies.slice() : [];
+    const prevScrollTop = proxyListEl.scrollTop;
+
+    if (indexToSelect >= 0 && indexToSelect < currentProxies.length) {
+      selectedProxyIndex = indexToSelect;
+    } else {
+      selectedProxyIndex = -1;
+    }
+
+    proxyListEl.textContent = '';
+
+    if (currentProxies.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'proxy-list-empty';
+      emptyEl.textContent = 'No saved proxies';
+      proxyListEl.appendChild(emptyEl);
+      deleteSelectedBtn.disabled = true;
+      return;
+    }
+
+    let selectedItemEl = null;
+    currentProxies.forEach((proxy, index) => {
+      const item = document.createElement('div');
+      item.className = 'proxy-list-item';
+      item.setAttribute('role', 'option');
+      item.dataset.index = index.toString();
+
+      const isSelected = (index === selectedProxyIndex);
+      item.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      if (isSelected) {
+        item.classList.add('selected');
+        selectedItemEl = item;
+      }
+
+      const handle = document.createElement('span');
+      handle.className = 'drag-handle';
+      handle.setAttribute('aria-hidden', 'true');
+      handle.title = 'Drag to reorder';
+      handle.appendChild(createDragHandleSvg());
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'proxy-item-text';
+      const proxyText = formatProxyLabel(proxy);
+      textSpan.textContent = proxyText;
+      item.title = proxyText;
+
+      item.appendChild(handle);
+      item.appendChild(textSpan);
+      proxyListEl.appendChild(item);
+    });
+
+    const indicator = document.createElement('span');
+    indicator.className = 'drop-indicator';
+    proxyListEl.appendChild(indicator);
+
+    proxyListEl.scrollTop = prevScrollTop;
+    if (scrollSelected && selectedItemEl) {
+      selectedItemEl.scrollIntoView({ block: 'nearest' });
+    }
+    deleteSelectedBtn.disabled = (selectedProxyIndex < 0);
+  }
+
+  async function selectProxyByIndex(index, { updateForm = true, scrollIntoView = false } = {}) {
+    await proxyWriteQueue;
+    const proxies = await getSavedProxies();
+    if (proxies.length === 0 || index < 0 || index >= proxies.length) {
+      renderProxyList(proxies, -1);
+      clearForm();
+      return;
+    }
+
+    renderProxyList(proxies, index, { scrollSelected: scrollIntoView });
+    if (updateForm) {
+      loadProxyIntoForm(index, proxies);
+    } else {
+      editingProxyIndexInput.value = index.toString();
+      deleteSelectedBtn.disabled = false;
+      updateConnectButtonState();
+    }
   }
 
   // Modified to accept a preferred proxy URL to select and a flag to skip form update
   async function populateProxyList(preferredProxyUrl = null, skipFormUpdate = false) {
     const proxies = await getSavedProxies();
-    const currentSelectedListValue = proxyListSelect.value; // Save before clearing
-    proxyListSelect.innerHTML = '';
     let preferredIndex = -1;
-    let actuallySelectedValue = null; // What will actually be selected
 
-    proxies.forEach((proxy, index) => {
-      const option = document.createElement('option');
-      option.value = index.toString();
-      // Handle empty host/port for display
-      const hostDisplay = proxy.host || '[empty]';
-      const portDisplay = proxy.port || '0';
-      const proxyText = `${proxy.name} (${proxy.type}://${hostDisplay}:${portDisplay})`;
-      option.textContent = proxyText;
-      proxyListSelect.appendChild(option);
-      if (preferredProxyUrl && proxies[index] && buildProxyUrl(proxies[index]) === preferredProxyUrl) {
-        preferredIndex = index;
-      }
-    });
+    if (preferredProxyUrl) {
+      preferredIndex = proxies.findIndex((proxy) => proxy && buildProxyUrl(proxy) === preferredProxyUrl);
+    }
 
     if (proxies.length > 0) {
+      let targetIndex;
       if (preferredIndex !== -1) {
-        proxyListSelect.value = preferredIndex.toString();
-        actuallySelectedValue = preferredIndex.toString();
-      } else if (document.querySelector(`#proxy-list-select option[value='${currentSelectedListValue}']`)) {
-        // If no preferred, try to keep old selection if it still exists (e.g. list just reordered)
-        proxyListSelect.value = currentSelectedListValue;
-        actuallySelectedValue = currentSelectedListValue;
+        targetIndex = preferredIndex;
+      } else if (selectedProxyIndex >= 0 && selectedProxyIndex < proxies.length) {
+        targetIndex = selectedProxyIndex;
       } else {
-        // Default to first item if no preferred and old selection is gone
-        proxyListSelect.value = "0";
-        actuallySelectedValue = "0";
+        targetIndex = 0;
       }
-      // Dispatch change event only if a selection was made and it potentially updates the form
-      // and we haven't asked to skip form updates
-      if (actuallySelectedValue !== null && !skipFormUpdate) {
-         proxyListSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+      renderProxyList(proxies, targetIndex, { scrollSelected: preferredIndex !== -1 });
+      if (!skipFormUpdate) {
+        loadProxyIntoForm(targetIndex, proxies);
+      } else {
+        editingProxyIndexInput.value = targetIndex.toString();
+        deleteSelectedBtn.disabled = false;
+        updateConnectButtonState();
       }
     } else {
+      renderProxyList([], -1);
       clearForm(); // This will also call updateConnectButtonState
-      actuallySelectedValue = null;
     }
-    // updateConnectButtonState(); // Called by change event or clearForm typically
-    // If no items and clearForm is called, button state is handled.
-    // If items exist and change is dispatched, button state is handled by the change handler indirectly calling it.
-    // If items exist but no change event is dispatched (e.g. selection was already correct and didn't change),
-    // we might need an explicit call. However, the main call in init after populateProxyList should cover it.
   }
+
+  function remapIndexAfterMove(index, fromIndex, toIndex) {
+    if (index < 0) return index;
+    if (index === fromIndex) return toIndex;
+    if (fromIndex < index && toIndex >= index) return index - 1;
+    if (fromIndex > index && toIndex <= index) return index + 1;
+    return index;
+  }
+
+  function reorderProxy(fromIndex, toIndex) {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return Promise.resolve();
+
+    return enqueueProxyOp(async () => {
+      try {
+        const proxies = await getSavedProxies();
+        if (fromIndex >= proxies.length || toIndex >= proxies.length) return;
+
+        const [movedProxy] = proxies.splice(fromIndex, 1);
+        proxies.splice(toIndex, 0, movedProxy);
+
+        await saveProxies(proxies);
+
+        const nextSelectedIndex = remapIndexAfterMove(selectedProxyIndex, fromIndex, toIndex);
+        const currentEditIndex = parseInt(editingProxyIndexInput.value, 10);
+        if (!isNaN(currentEditIndex) && currentEditIndex >= 0) {
+          editingProxyIndexInput.value = remapIndexAfterMove(currentEditIndex, fromIndex, toIndex).toString();
+        }
+
+        renderProxyList(proxies, nextSelectedIndex);
+        showUIMessage('Proxy order updated.', 'info');
+      } catch (error) {
+        console.error('Error reordering proxy:', error);
+        showUIMessage('Failed to save proxy order.', 'error');
+      }
+    });
+  }
+
+  // --- Drag and Drop Reordering for Proxy List ---
+  const DRAG_THRESHOLD = 5;
+  let suppressNextClick = false;
+
+  function ensureDropIndicator() {
+    let indicator = proxyListEl.querySelector('.drop-indicator');
+    if (!indicator) {
+      indicator = document.createElement('span');
+      indicator.className = 'drop-indicator';
+      proxyListEl.appendChild(indicator);
+    }
+    return indicator;
+  }
+
+  function computeInsertIndex(clientY) {
+    const items = Array.from(proxyListEl.querySelectorAll('.proxy-list-item'));
+    for (let i = 0; i < items.length; i++) {
+      const rect = items[i].getBoundingClientRect();
+      const midY = rect.top + rect.height / 2;
+      if (clientY < midY) {
+        return i;
+      }
+    }
+    return items.length;
+  }
+
+  function updateDragVisuals(clientY) {
+    if (!dragState || !dragState.isDragging) return;
+
+    const listRect = proxyListEl.getBoundingClientRect();
+    const ghostHeight = dragState.ghostEl.offsetHeight || dragState.itemRect.height;
+    const rawTop = clientY - dragState.pointerOffsetY;
+    const clampedTop = Math.max(
+      listRect.top - 8,
+      Math.min(rawTop, listRect.bottom - ghostHeight + 8)
+    );
+    dragState.ghostEl.style.top = `${clampedTop}px`;
+
+    const items = Array.from(proxyListEl.querySelectorAll('.proxy-list-item'));
+    const insertIndex = computeInsertIndex(clientY);
+    dragState.insertIndex = insertIndex;
+
+    const indicator = dragState.indicatorEl;
+    const isNoOp = (insertIndex === dragState.fromIndex || insertIndex === dragState.fromIndex + 1);
+    if (isNoOp || items.length === 0) {
+      indicator.style.display = 'none';
+      return;
+    }
+
+    let topPos = 0;
+    if (insertIndex < items.length) {
+      topPos = Math.max(0, items[insertIndex].offsetTop - 1);
+    } else {
+      const lastItem = items[items.length - 1];
+      topPos = lastItem.offsetTop + lastItem.offsetHeight - 2;
+    }
+    indicator.style.top = `${topPos}px`;
+    indicator.style.display = 'block';
+  }
+
+  function runAutoScroll() {
+    if (!dragState || !dragState.isDragging) {
+      autoScrollFrameId = null;
+      return;
+    }
+
+    const listRect = proxyListEl.getBoundingClientRect();
+    const edgeZone = 28;
+    const maxSpeed = 7;
+    let delta = 0;
+
+    if (dragState.lastClientY < listRect.top + edgeZone) {
+      const ratio = Math.min(1, (listRect.top + edgeZone - dragState.lastClientY) / edgeZone);
+      delta = -Math.ceil(ratio * maxSpeed);
+    } else if (dragState.lastClientY > listRect.bottom - edgeZone) {
+      const ratio = Math.min(1, (dragState.lastClientY - (listRect.bottom - edgeZone)) / edgeZone);
+      delta = Math.ceil(ratio * maxSpeed);
+    }
+
+    if (delta !== 0) {
+      const prevScrollTop = proxyListEl.scrollTop;
+      proxyListEl.scrollTop += delta;
+      if (proxyListEl.scrollTop !== prevScrollTop) {
+        updateDragVisuals(dragState.lastClientY);
+      }
+    }
+
+    autoScrollFrameId = requestAnimationFrame(runAutoScroll);
+  }
+
+  function cleanupDrag() {
+    if (autoScrollFrameId !== null) {
+      cancelAnimationFrame(autoScrollFrameId);
+      autoScrollFrameId = null;
+    }
+    window.removeEventListener('pointermove', onWindowPointerMove);
+    window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
+    window.removeEventListener('keydown', onDragKeyDown);
+    window.removeEventListener('blur', onWindowPointerCancel);
+
+    if (dragState) {
+      try {
+        if (proxyListEl.hasPointerCapture(dragState.pointerId)) {
+          proxyListEl.releasePointerCapture(dragState.pointerId);
+        }
+      } catch (_) {}
+      if (dragState.sourceEl) {
+        dragState.sourceEl.classList.remove('dragging');
+      }
+      if (dragState.ghostEl && dragState.ghostEl.parentNode) {
+        dragState.ghostEl.parentNode.removeChild(dragState.ghostEl);
+      }
+      if (dragState.indicatorEl) {
+        dragState.indicatorEl.style.display = 'none';
+      }
+    }
+    document.body.classList.remove('is-dragging');
+    dragState = null;
+  }
+
+  function onDragKeyDown(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cleanupDrag();
+    }
+  }
+
+  function onWindowPointerCancel() {
+    cleanupDrag();
+  }
+
+  function onWindowPointerMove(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    dragState.lastClientY = e.clientY;
+
+    if (!dragState.isDragging) {
+      const dx = e.clientX - dragState.startX;
+      const dy = e.clientY - dragState.startY;
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD) {
+        return;
+      }
+
+      dragState.isDragging = true;
+      dragState.sourceEl.classList.add('dragging');
+      document.body.classList.add('is-dragging');
+      try {
+        proxyListEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+
+      const ghost = document.createElement('div');
+      ghost.className = 'proxy-drag-ghost';
+      if (dragState.sourceEl.classList.contains('selected')) {
+        ghost.classList.add('selected');
+      }
+      const handleClone = document.createElement('span');
+      handleClone.className = 'drag-handle';
+      handleClone.appendChild(createDragHandleSvg());
+      const textClone = document.createElement('span');
+      textClone.className = 'proxy-item-text';
+      textClone.textContent = dragState.sourceEl.querySelector('.proxy-item-text')?.textContent || '';
+      ghost.appendChild(handleClone);
+      ghost.appendChild(textClone);
+
+      ghost.style.left = `${dragState.itemRect.left}px`;
+      ghost.style.width = `${dragState.itemRect.width}px`;
+      ghost.style.top = `${dragState.itemRect.top}px`;
+      document.body.appendChild(ghost);
+
+      dragState.ghostEl = ghost;
+      dragState.indicatorEl = ensureDropIndicator();
+      autoScrollFrameId = requestAnimationFrame(runAutoScroll);
+    }
+
+    e.preventDefault();
+    updateDragVisuals(e.clientY);
+  }
+
+  async function onWindowPointerUp(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+
+    const wasDragging = dragState.isDragging;
+    const fromIndex = dragState.fromIndex;
+    const insertIndex = dragState.insertIndex;
+
+    cleanupDrag();
+
+    suppressNextClick = true;
+    setTimeout(() => {
+      suppressNextClick = false;
+    }, 0);
+
+    if (wasDragging) {
+      if (insertIndex !== null && insertIndex !== fromIndex && insertIndex !== fromIndex + 1) {
+        const toIndex = insertIndex > fromIndex ? insertIndex - 1 : insertIndex;
+        await reorderProxy(fromIndex, toIndex);
+      }
+    } else {
+      proxyListEl.focus({ preventScroll: true });
+      await selectProxyByIndex(fromIndex, { updateForm: true });
+    }
+  }
+
+  proxyListEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const item = e.target.closest('.proxy-list-item');
+    if (!item || !proxyListEl.contains(item)) return;
+
+    const index = parseInt(item.dataset.index, 10);
+    if (isNaN(index)) return;
+
+    // If only 1 item, skip drag tracking and let click handle selection
+    if (currentProxies.length <= 1) return;
+
+    const itemRect = item.getBoundingClientRect();
+    dragState = {
+      pointerId: e.pointerId,
+      fromIndex: index,
+      sourceEl: item,
+      itemRect,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastClientY: e.clientY,
+      pointerOffsetY: e.clientY - itemRect.top,
+      isDragging: false,
+      insertIndex: null,
+      ghostEl: null,
+      indicatorEl: null,
+    };
+
+    window.addEventListener('pointermove', onWindowPointerMove);
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerCancel);
+    window.addEventListener('keydown', onDragKeyDown);
+    window.addEventListener('blur', onWindowPointerCancel);
+  });
+
+  proxyListEl.addEventListener('click', async (e) => {
+    if (suppressNextClick) return;
+    const item = e.target.closest('.proxy-list-item');
+    if (!item || !proxyListEl.contains(item)) return;
+    const index = parseInt(item.dataset.index, 10);
+    if (isNaN(index)) return;
+    proxyListEl.focus({ preventScroll: true });
+    await selectProxyByIndex(index, { updateForm: true });
+  });
+
+  proxyListEl.addEventListener('keydown', async (e) => {
+    if (currentProxies.length === 0) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (e.altKey && selectedProxyIndex >= 0 && selectedProxyIndex < currentProxies.length - 1) {
+        await reorderProxy(selectedProxyIndex, selectedProxyIndex + 1);
+        const selectedEl = proxyListEl.querySelector('.proxy-list-item.selected');
+        if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' });
+      } else {
+        const nextIndex = Math.min(currentProxies.length - 1, selectedProxyIndex + 1);
+        if (nextIndex !== selectedProxyIndex) {
+          await selectProxyByIndex(nextIndex, { updateForm: true, scrollIntoView: true });
+        }
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (e.altKey && selectedProxyIndex > 0) {
+        await reorderProxy(selectedProxyIndex, selectedProxyIndex - 1);
+        const selectedEl = proxyListEl.querySelector('.proxy-list-item.selected');
+        if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' });
+      } else {
+        const prevIndex = Math.max(0, selectedProxyIndex - 1);
+        if (prevIndex !== selectedProxyIndex) {
+          await selectProxyByIndex(prevIndex, { updateForm: true, scrollIntoView: true });
+        }
+      }
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      await selectProxyByIndex(0, { updateForm: true, scrollIntoView: true });
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      await selectProxyByIndex(currentProxies.length - 1, { updateForm: true, scrollIntoView: true });
+    }
+  });
 
   function updateConnectButtonState() {
     const currentFormData = getCurrentFormData();
-    // Remove previous console logs for clarity now
-    // console.log('[Popup] updateConnectButtonState: currentFormData:', currentFormData);
-    // console.log('[Popup] updateConnectButtonState: configuredProxyUrlInPopup at start:', configuredProxyUrlInPopup);
     connectBtn.disabled = !currentFormData;
+    connectCurrentSiteBtn.disabled = !currentFormData || !currentSiteDomain;
 
     if (configuredProxyUrlInPopup && currentFormData) {
       const formProxyUrl = buildProxyUrl(currentFormData);
@@ -285,53 +773,22 @@ document.addEventListener('DOMContentLoaded', () => {
         connectBtn.dataset.action = "disconnect_selected";
         connectBtn.classList.remove('primary-action');
         connectBtn.classList.add('disconnect-button');
-        // console.log('[Popup] updateConnectButtonState: Set to Disconnect');
       } else {
         connectBtn.textContent = "Connect";
         connectBtn.dataset.action = "connect_selected";
         connectBtn.classList.remove('disconnect-button');
         connectBtn.classList.add('primary-action');
-        // console.log('[Popup] updateConnectButtonState: Set to Connect (configured and form differ)');
       }
     } else { // configuredProxyUrlInPopup is null (or form invalid)
       connectBtn.textContent = "Connect";
       connectBtn.dataset.action = "connect_selected";
       connectBtn.classList.remove('disconnect-button');
       connectBtn.classList.add('primary-action');
-      // console.log('[Popup] updateConnectButtonState: Set to Connect (configuredProxyUrlInPopup is null or form invalid)');
     }
   }
 
-  proxyListSelect.addEventListener('change', async () => {
-    const selectedIndex = proxyListSelect.value;
-    if (proxyListSelect.options.length === 0 || selectedIndex === "") {
-      clearForm();
-      return;
-    }
-    const proxies = await getSavedProxies();
-    const proxy = proxies[parseInt(selectedIndex)];
-    if (proxy) {
-      editingProxyIndexInput.value = selectedIndex;
-      proxyNameInput.value = proxy.name;
-      proxyTypeSelect.value = proxy.type;
-      proxyHostInput.value = proxy.host;
-      proxyPortInput.value = proxy.port;
-      proxyUsernameInput.value = proxy.username || '';
-      proxyPasswordInput.value = proxy.password || '';
-      
-      // Also update the full proxy URL field
-      const fullUrl = buildProxyUrl(proxy);
-      pasteProxyUrlInput.value = fullUrl || '';
-      
-      deleteSelectedBtn.disabled = false;
-    } else {
-      clearForm();
-    }
-    updateConnectButtonState();
-  });
-
   // Add event listeners to form inputs to update connect button state dynamically
-  [proxyNameInput, proxyTypeSelect, proxyHostInput, proxyPortInput, proxyUsernameInput, proxyPasswordInput].forEach(input => {
+  formInputs.forEach(input => {
     input.addEventListener('input', updateConnectButtonState);
   });
 
@@ -390,11 +847,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const name = proxyNameInput.value.trim();
     const type = proxyTypeSelect.value;
     const host = proxyHostInput.value.trim();
-    const port = parseInt(proxyPortInput.value.trim());
+    const portStr = proxyPortInput.value.trim();
+    const port = /^\d+$/.test(portStr) ? Number(portStr) : NaN;
     const username = proxyUsernameInput.value.trim();
     const password = proxyPasswordInput.value; // Don't trim
 
-    if (!name || !host || !port || isNaN(port)) {
+    if (!name || !host || !isValidPort(port)) {
       // No UI message here as button state will reflect this
       return null;
     }
@@ -402,8 +860,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Add auto-save event listeners to all input fields
-  [proxyNameInput, proxyTypeSelect, proxyHostInput, proxyPortInput, proxyUsernameInput, proxyPasswordInput].forEach(input => {
-    input.addEventListener('change', autoSaveProxy);
+  formInputs.forEach(input => {
+    input.addEventListener('change', () => {
+      clearTimeout(input.saveTimeout);
+      autoSaveProxy();
+    });
     input.addEventListener('input', () => {
       // Small delay to avoid too frequent saves while typing
       clearTimeout(input.saveTimeout);
@@ -411,144 +872,166 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
-  async function autoSaveProxy() {
+  function autoSaveProxy() {
     const proxyData = getCurrentFormData();
-    if (!proxyData) return; // Don't save if data is invalid
+    if (!proxyData) return Promise.resolve(); // Don't save if data is invalid
 
-    const proxies = await getSavedProxies();
-    const editIndex = parseInt(editingProxyIndexInput.value);
+    // Capture editIndex synchronously before awaiting storage
+    const editIndex = parseInt(editingProxyIndexInput.value, 10);
 
-    if (editIndex > -1 && editIndex < proxies.length) {
-      // Update existing proxy
-      proxies[editIndex] = proxyData;
-      await saveProxies(proxies);
-      await populateProxyList();
-      proxyListSelect.value = editIndex.toString();
-      updateConnectButtonState();
-    } else if (editIndex === -1 && proxyData.host && proxyData.host.trim() !== '') {
-      // Create a new proxy if we're not editing an existing one 
-      // and the host is filled (don't save completely empty proxies)
-      proxies.push(proxyData);
-      await saveProxies(proxies);
-      const newIndex = proxies.length - 1;
-      await populateProxyList();
-      proxyListSelect.value = newIndex.toString();
-      editingProxyIndexInput.value = newIndex.toString();
-      updateConnectButtonState();
-      showUIMessage('New proxy saved', 'info');
-    }
+    return enqueueProxyOp(async () => {
+      try {
+        const proxies = await getSavedProxies();
+
+        if (editIndex > -1 && editIndex < proxies.length) {
+          // Update existing proxy
+          proxies[editIndex] = proxyData;
+          await saveProxies(proxies);
+          if (dragState) {
+            // Update item text in place so an in-progress drag isn't interrupted
+            currentProxies[editIndex] = proxyData;
+            const label = formatProxyLabel(proxyData);
+            const itemEl = proxyListEl.querySelector(`.proxy-list-item[data-index="${editIndex}"]`);
+            if (itemEl) {
+              itemEl.title = label;
+              const textEl = itemEl.querySelector('.proxy-item-text');
+              if (textEl) textEl.textContent = label;
+            }
+            if (dragState.fromIndex === editIndex && dragState.ghostEl) {
+              const ghostTextEl = dragState.ghostEl.querySelector('.proxy-item-text');
+              if (ghostTextEl) ghostTextEl.textContent = label;
+            }
+          } else {
+            const keepIndex = (selectedProxyIndex > -1 && selectedProxyIndex < proxies.length)
+              ? selectedProxyIndex
+              : editIndex;
+            renderProxyList(proxies, keepIndex);
+          }
+          updateConnectButtonState();
+        } else if (editIndex === -1 && proxyData.host && proxyData.host.trim() !== '') {
+          // Create a new proxy if we're not editing an existing one
+          // and the host is filled (don't save completely empty proxies)
+          proxies.push(proxyData);
+          await saveProxies(proxies);
+          const newIndex = proxies.length - 1;
+          editingProxyIndexInput.value = newIndex.toString();
+          renderProxyList(proxies, newIndex, { scrollSelected: true });
+          updateConnectButtonState();
+          showUIMessage('New proxy saved', 'info');
+        }
+      } catch (error) {
+        console.error('Error auto-saving proxy:', error);
+        showUIMessage('Failed to auto-save proxy.', 'error');
+      }
+    });
   }
 
   // Create new empty proxy button
-  saveAsNewBtn.addEventListener('click', async () => {
-    try {
-      // Get existing proxies
-      const proxies = await getSavedProxies();
-      
-      // Generate a unique name by adding a number suffix if needed
-      let baseName = 'New Proxy';
-      let uniqueName = baseName;
-      let counter = 2;
-      
-      // Check if the name exists and add a suffix if needed
-      while (proxies.some(proxy => proxy.name === uniqueName)) {
-        uniqueName = `${baseName} ${counter}`;
-        counter++;
+  saveAsNewBtn.addEventListener('click', () => {
+    enqueueProxyOp(async () => {
+      try {
+        clearPendingAutoSaveTimers();
+        // Get existing proxies
+        const proxies = await getSavedProxies();
+
+        // Generate a unique name by adding a number suffix if needed
+        let baseName = 'New Proxy';
+        let uniqueName = baseName;
+        let counter = 2;
+
+        // Check if the name exists and add a suffix if needed
+        while (proxies.some(proxy => proxy.name === uniqueName)) {
+          uniqueName = `${baseName} ${counter}`;
+          counter++;
+        }
+
+        // First create and save a new proxy entry with the unique name
+        const newProxy = {
+          name: uniqueName,
+          type: 'socks5',
+          host: '',
+          port: 0,
+          username: '',
+          password: ''
+        };
+
+        // Save to storage
+        proxies.push(newProxy);
+        await saveProxies(proxies);
+
+        // Now manually clear the form
+        pasteProxyUrlInput.value = '';
+        proxyNameInput.value = uniqueName;
+        proxyTypeSelect.value = 'socks5';
+        proxyHostInput.value = '';
+        proxyPortInput.value = '';
+        proxyUsernameInput.value = '';
+        proxyPasswordInput.value = '';
+
+        // Mark this as editing the new proxy
+        const newIndex = proxies.length - 1;
+        editingProxyIndexInput.value = newIndex.toString();
+
+        // Render and select the new proxy without overwriting the form
+        renderProxyList(proxies, newIndex, { scrollSelected: true });
+
+        // Enable delete button and update connect button
+        deleteSelectedBtn.disabled = false;
+        updateConnectButtonState();
+
+        // Focus the name field for immediate editing
+        proxyNameInput.focus();
+        proxyNameInput.select();
+
+        showUIMessage(`Created new empty proxy configuration: ${uniqueName}`, 'info');
+      } catch (error) {
+        console.error('Error creating new proxy:', error);
+        showUIMessage('Failed to create new proxy', 'error');
       }
-      
-      // First create and save a new proxy entry with the unique name
-      const newProxy = {
-        name: uniqueName,
-        type: 'socks5',
-        host: '',
-        port: 0,
-        username: '',
-        password: ''
-      };
-
-      // Save to storage
-      proxies.push(newProxy);
-      await saveProxies(proxies);
-      
-      // Now manually clear the form
-      pasteProxyUrlInput.value = '';
-      proxyNameInput.value = uniqueName;
-      proxyTypeSelect.value = 'socks5';
-      proxyHostInput.value = '';
-      proxyPortInput.value = '';
-      proxyUsernameInput.value = '';
-      proxyPasswordInput.value = '';
-
-      // Mark this as editing the new proxy
-      const newIndex = proxies.length - 1;
-      editingProxyIndexInput.value = newIndex.toString();
-      
-      // Update the select list without triggering form changes
-      // (we'll manually select the right option)
-      proxyListSelect.innerHTML = '';
-      proxies.forEach((proxy, index) => {
-        const option = document.createElement('option');
-        option.value = index.toString();
-        // Handle empty host/port for display
-        const hostDisplay = proxy.host || '[empty]';
-        const portDisplay = proxy.port || '0';
-        const proxyText = `${proxy.name} (${proxy.type}://${hostDisplay}:${portDisplay})`;
-        option.textContent = proxyText;
-        proxyListSelect.appendChild(option);
-      });
-      
-      // Select the new proxy in the list
-      proxyListSelect.value = newIndex.toString();
-      
-      // Enable delete button and update connect button
-      deleteSelectedBtn.disabled = false;
-      updateConnectButtonState();
-      
-      // Focus the name field for immediate editing
-      proxyNameInput.focus();
-      proxyNameInput.select();
-      
-      showUIMessage(`Created new empty proxy configuration: ${uniqueName}`, 'info');
-    } catch (error) {
-      console.error('Error creating new proxy:', error);
-      showUIMessage('Failed to create new proxy', 'error');
-    }
+    });
   });
 
-  deleteSelectedBtn.addEventListener('click', async () => {
-    const selectedIndex = parseInt(editingProxyIndexInput.value);
-    if (selectedIndex < 0) {
-      showUIMessage('No proxy loaded to delete. Select one from the list first.', 'warning');
-      return;
-    }
-    const proxies = await getSavedProxies();
-    if (selectedIndex >= 0 && selectedIndex < proxies.length) {
-      const deletedProxyUrl = buildProxyUrl(proxies[selectedIndex]);
-      const wasActiveInPopup = (deletedProxyUrl === configuredProxyUrlInPopup);
+  deleteSelectedBtn.addEventListener('click', () => {
+    enqueueProxyOp(async () => {
+      try {
+        clearPendingAutoSaveTimers();
+        const selectedIndex = parseInt(editingProxyIndexInput.value, 10);
+        if (selectedIndex < 0) {
+          showUIMessage('No proxy loaded to delete. Select one from the list first.', 'warning');
+          return;
+        }
+        const proxies = await getSavedProxies();
+        if (selectedIndex >= 0 && selectedIndex < proxies.length) {
+          const deletedProxyUrl = buildProxyUrl(proxies[selectedIndex]);
+          const wasActiveInPopup = (deletedProxyUrl === configuredProxyUrlInPopup);
 
-      proxies.splice(selectedIndex, 1);
-      await saveProxies(proxies);
-      await populateProxyList(); 
-      showUIMessage('Proxy deleted.', 'success');
+          proxies.splice(selectedIndex, 1);
+          await saveProxies(proxies);
+          selectedProxyIndex = proxies.length > 0 ? Math.min(selectedIndex, proxies.length - 1) : -1;
+          await populateProxyList();
+          showUIMessage('Proxy deleted.', 'success');
 
-      if (wasActiveInPopup) {
-        configuredProxyUrlInPopup = null; // Clear our popup's configured state
-        // Also tell background to disconnect Chrome and Node app
-        chrome.runtime.sendMessage({ action: "disconnectProxy" }, (response) => {
-          if (chrome.runtime.lastError || !response || !response.success) {
-            console.error('Error auto-disconnecting after delete:', response ? response.message : chrome.runtime.lastError.message);
+          if (wasActiveInPopup) {
+            configuredProxyUrlInPopup = null; // Clear our popup's configured state
+            // Also tell background to disconnect Chrome and Node app
+            chrome.runtime.sendMessage({ action: "disconnectProxy" }, (response) => {
+              if (chrome.runtime.lastError || !response || !response.success) {
+                console.error('Error auto-disconnecting after delete:', response ? response.message : chrome.runtime.lastError.message);
+              }
+              updateStatusDisplay();
+            });
+          } else {
+            updateConnectButtonState(); // Update button if a non-active proxy was deleted
           }
-          // updateStatusDisplay will refresh displayedNodeUpstreamUrl and call updateConnectButtonState
-          // updateConnectButtonState will use the now-null configuredProxyUrlInPopup
-          updateStatusDisplay(); 
-        });
-      } else {
-         updateConnectButtonState(); // Update button if a non-active proxy was deleted
+        } else {
+          showUIMessage('Error: Could not delete proxy. Index out of bounds.', 'error');
+          clearForm();
+        }
+      } catch (error) {
+        console.error('Error deleting proxy:', error);
+        showUIMessage('Failed to delete proxy.', 'error');
       }
-    } else {
-      showUIMessage('Error: Could not delete proxy. Index out of bounds.', 'error');
-      clearForm(); 
-    }
+    });
   });
 
   connectBtn.addEventListener('click', () => {
@@ -686,8 +1169,31 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function notifyBackgroundApplyBypassList() {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ action: 'applyBypassList' }, () => {
+        if (chrome.runtime.lastError) {
+          console.error('applyBypassList error:', chrome.runtime.lastError.message);
+        }
+        resolve();
+      });
+    });
+  }
+
+  function notifyBackgroundRefreshBadge() {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ action: 'refreshBadge' }, () => {
+        if (chrome.runtime.lastError) {
+          console.error('refreshBadge error:', chrome.runtime.lastError.message);
+        }
+        resolve();
+      });
+    });
+  }
+
   async function loadBypassListToTextarea() {
     const list = await getBypassList();
+    lastSavedBypassListSnapshot = JSON.stringify(list);
     bypassListTextarea.value = list.join('\n');
   }
 
@@ -695,9 +1201,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const lines = bypassListTextarea.value.split('\n');
     const formattedList = lines.map(line => formatBypassEntry(line)).filter(item => item !== null && item.trim() !== '');
     const uniqueList = [...new Set(formattedList)]; // Ensure uniqueness
+    const snapshot = JSON.stringify(uniqueList);
+    bypassListTextarea.value = uniqueList.join('\n');
+    if (snapshot === lastSavedBypassListSnapshot) {
+      return;
+    }
     await saveBypassList(uniqueList);
-    // Reload into textarea to show the formatted/deduplicated version
-    bypassListTextarea.value = uniqueList.join('\n'); 
+    lastSavedBypassListSnapshot = snapshot;
+    await notifyBackgroundApplyBypassList();
     showUIMessage('Bypass list updated.', 'info');
   }
 
@@ -706,7 +1217,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   clearBypassListBtn.addEventListener('click', async () => {
     await saveBypassList([]);
+    lastSavedBypassListSnapshot = JSON.stringify([]);
     bypassListTextarea.value = ''; // Clear textarea as well
+    await notifyBackgroundApplyBypassList();
     showUIMessage('Bypass list cleared.', 'info');
   });
 
@@ -717,8 +1230,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!tab?.url) return null;
       
       const url = new URL(tab.url);
-      const domain = url.hostname.replace(/^www\./, '');
-      return domain;
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return null;
+      }
+      const domain = url.hostname.toLowerCase().replace(/^www\./, '');
+      return domain || null;
     } catch (e) {
       console.error('Error getting current tab domain:', e);
       return null;
@@ -727,14 +1243,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Update the current site domain span
   async function updateCurrentSiteDomain() {
-    const domain = await getCurrentTabDomain();
-    if (domain) {
-      currentSiteDomainSpan.textContent = domain;
-      connectCurrentSiteBtn.disabled = false;
+    currentSiteDomain = await getCurrentTabDomain();
+    if (currentSiteDomain) {
+      currentSiteDomainSpan.textContent = currentSiteDomain;
     } else {
       currentSiteDomainSpan.textContent = 'current site';
-      connectCurrentSiteBtn.disabled = true;
     }
+    updateConnectButtonState();
   }
 
   // Connect only for current site button
@@ -788,18 +1303,11 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.action.setBadgeBackgroundColor({ color: '#FFA500' }); // Orange color
   });
 
-  backToMainIconBtn.addEventListener('click', () => {
+  backToMainIconBtn.addEventListener('click', async () => {
+    await saveTextareaToBypassList();
     settingsView.style.display = 'none';
     mainView.style.display = 'block';
-    // Restore the original badge state based on proxy connection
-    chrome.storage.sync.get(['currentProxyStatus'], (data) => {
-      if (data.currentProxyStatus === 'connected') {
-        chrome.action.setBadgeText({ text: 'ON' });
-        chrome.action.setBadgeBackgroundColor({ color: [76, 175, 80, 255] }); // Green
-      } else {
-        chrome.action.setBadgeText({ text: '' });
-      }
-    });
+    await notifyBackgroundRefreshBadge();
   });
 
   // --- Sync Settings Management ---
@@ -866,24 +1374,43 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
   
+  // Shared user preference keys that should migrate when toggling Browser Sync.
+  // Instance-specific keys (extensionInstanceId, currentProxyStatus, currentUpstream,
+  // siteSpecificMode, siteSpecificDomain, localProxyAddress) must remain local-only.
+  const SYNCABLE_KEYS = ['savedProxies', 'bypassList'];
+
   // Event listener for the sync toggle
   syncToggle.addEventListener('change', async () => {
     const isSyncEnabled = syncToggle.checked;
     await saveSyncSettings(isSyncEnabled);
     syncStatusText.textContent = isSyncEnabled ? 'Enabled' : 'Disabled';
     
-    // If we're turning off sync, move data from sync to local
+    // If we're turning off sync, copy only shared preferences from sync to local
     if (!isSyncEnabled) {
       try {
-        // Move data from sync to local
-        const syncData = await new Promise((resolve) => {
-          chrome.storage.sync.get(null, resolve);
+        const syncData = await new Promise((resolve, reject) => {
+          chrome.storage.sync.get(SYNCABLE_KEYS, (items) => {
+            if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
+            else resolve(items || {});
+          });
         });
-        
-        // Save to local storage
-        await new Promise((resolve) => {
-          chrome.storage.local.set(syncData, resolve);
+
+        const payload = {};
+        SYNCABLE_KEYS.forEach((key) => {
+          if (syncData[key] !== undefined) payload[key] = syncData[key];
         });
+
+        if (Object.keys(payload).length > 0) {
+          if (payload.savedProxies) {
+            lastSavedProxiesSnapshot = JSON.stringify(payload.savedProxies);
+          }
+          await new Promise((resolve, reject) => {
+            chrome.storage.local.set(payload, () => {
+              if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
+              else resolve();
+            });
+          });
+        }
         
         showUIMessage('Proxy settings moved to local storage.', 'info');
       } catch (error) {
@@ -891,30 +1418,48 @@ document.addEventListener('DOMContentLoaded', () => {
         showUIMessage('Error moving data to local storage.', 'error');
       }
     } else {
-      // If we're turning on sync, move data from local to sync
+      // If we're turning on sync, copy only shared preferences from local to sync
       try {
-        // Move data from local to sync
-        const localData = await new Promise((resolve) => {
-          chrome.storage.local.get(null, resolve);
+        const localData = await new Promise((resolve, reject) => {
+          chrome.storage.local.get(SYNCABLE_KEYS, (items) => {
+            if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
+            else resolve(items || {});
+          });
         });
-        
-        // Remove syncEnabled from the data to avoid overriding it
-        delete localData.syncEnabled;
-        
-        // Save to sync storage
-        await new Promise((resolve) => {
-          chrome.storage.sync.set(localData, resolve);
+
+        const payload = {};
+        SYNCABLE_KEYS.forEach((key) => {
+          if (localData[key] !== undefined) payload[key] = localData[key];
         });
+
+        if (Object.keys(payload).length > 0) {
+          if (payload.savedProxies) {
+            lastSavedProxiesSnapshot = JSON.stringify(payload.savedProxies);
+          }
+          await new Promise((resolve, reject) => {
+            chrome.storage.sync.set(payload, () => {
+              if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
+              else resolve();
+            });
+          });
+        }
         
         showUIMessage('Proxy settings moved to sync storage.', 'info');
       } catch (error) {
         console.error('Error moving data from local to sync:', error);
-        showUIMessage('Error moving data to sync storage.', 'error');
+        // Roll back toggle so active storage stays local and no data is lost
+        syncToggle.checked = false;
+        await saveSyncSettings(false);
+        syncStatusText.textContent = 'Disabled';
+        showUIMessage('Error moving data to sync storage (quota exceeded?). Sync remains disabled.', 'error');
       }
     }
     
-    // Update the UI after the change
-    updateSyncUI();
+    // Refresh UI and re-apply bypass list from the active storage
+    await updateSyncUI();
+    await loadBypassListToTextarea();
+    await populateProxyList(configuredProxyUrlInPopup);
+    await notifyBackgroundApplyBypassList();
   });
 
   async function init() {
@@ -939,19 +1484,12 @@ document.addEventListener('DOMContentLoaded', () => {
             nodeAppStatusSpan.textContent = response && response.success && response.running ? `Online${response.listeningAddress ? ` (Relay: ${response.listeningAddress})` : ''}` : (response && !response.success ? `Offline: ${response.message}` : 'Offline/Error');
             currentUpstreamSpan.textContent = displayedNodeUpstreamUrl || '-';
             
-            // Set initial badge state based on which view is visible
+            // Sync badge accurately via background badgeManager (respects SITE/OFF/BYPASS/ON)
             if (settingsView.style.display === 'block') {
                 chrome.action.setBadgeText({ text: 'BYPASS' });
                 chrome.action.setBadgeBackgroundColor({ color: '#FFA500' });
             } else {
-                chrome.storage.sync.get(['currentProxyStatus'], (data) => {
-                    if (data.currentProxyStatus === 'connected') {
-                        chrome.action.setBadgeText({ text: 'ON' });
-                        chrome.action.setBadgeBackgroundColor({ color: [76, 175, 80, 255] });
-                    } else {
-                        chrome.action.setBadgeText({ text: '' });
-                    }
-                });
+                notifyBackgroundRefreshBadge();
             }
             
             chrome.runtime.sendMessage({ action: "getChromeProxyStatus" }, (chromeStatusResponse) => {
@@ -972,8 +1510,6 @@ document.addEventListener('DOMContentLoaded', () => {
         
         // Now populate the list, trying to select the configured proxy
         await populateProxyList(configuredProxyUrlInPopup);
-        // populateProxyList will dispatch 'change' if selection happens, which updates form.
-        // Form fields should now be in sync with the selected item from the list (or empty if list is empty).
         
         updateConnectButtonState(); // Ensure button state is correct based on form and configuredProxyUrlInPopup
         
@@ -982,29 +1518,28 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Regular updates and listeners
         chrome.storage.onChanged.addListener(async (changes, namespace) => {
-          if (namespace === 'sync') {
-            let listNeedsRepopulate = false;
-            if (changes.savedProxies) {
-                console.log('[Popup] Storage: savedProxies changed.');
-                listNeedsRepopulate = true;
-            }
-            
-            // If currentUpstream changed in storage (by background.js), it implies Node app state might have changed.
-            // We should re-sync our configuredProxyUrlInPopup with this reported state IF it's a reliable source.
-            // However, the user wanted to decouple button from Node's reported state post-action.
-            // For now, storage change to currentUpstream will just trigger updateStatusDisplay for info spans.
-            // `configuredProxyUrlInPopup` is primarily managed by user direct actions (connect/disconnect) or initial load sync.
+          const syncEnabled = await getSyncSettings();
+          const activeNamespace = syncEnabled ? 'sync' : 'local';
 
-            if (listNeedsRepopulate) {
-                // Repopulate list, trying to maintain selection of configuredProxyUrlInPopup if it still exists
+          if (namespace === activeNamespace) {
+            if (changes.savedProxies && !dragState) {
+              const incomingSnapshot = JSON.stringify(changes.savedProxies.newValue || []);
+              if (incomingSnapshot !== lastSavedProxiesSnapshot) {
+                console.log('[Popup] Storage: savedProxies changed externally.');
                 await populateProxyList(configuredProxyUrlInPopup);
+              }
             }
-            
-            // Always refresh displayed statuses and button if relevant storage items change.
-            // updateStatusDisplay no longer changes configuredProxyUrlInPopup after initial load.
-            if (changes.savedProxies || changes.currentProxyStatus || changes.currentUpstream || changes.bypassList) {
-                 updateStatusDisplay(); 
+            if (changes.savedProxies || changes.bypassList) {
+              updateStatusDisplay();
             }
+          }
+
+          // Runtime connection state always lives in local storage (instance-isolated)
+          if (
+            namespace === 'local' &&
+            (changes.currentProxyStatus || changes.currentUpstream || changes.siteSpecificMode || changes.localProxyAddress)
+          ) {
+            updateStatusDisplay();
           }
         });
         setInterval(updateStatusDisplay, 5000);

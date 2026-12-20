@@ -9,16 +9,17 @@ html, body {
 }
 
 body {
-  padding: 10px;
+  padding: 8px;
   box-sizing: border-box;
 }
 
 .container {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   height: 100%;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 h2, h3, h4 {
@@ -44,7 +45,7 @@ h4 {
 
 .main-controls {
   background-color: #ffffff;
-  padding: 12px;
+  padding: 8px 10px;
   border-radius: 5px;
   border: 1px solid #d1d9e1;
   box-shadow: 0 1px 3px rgba(0,0,0,0.06);
@@ -52,11 +53,19 @@ h4 {
 
 .status-section {
   background-color: #ffffff;
-  padding: 10px;
+  padding: 7px 10px;
+  margin-top: 6px;
   border-radius: 5px;
   border: 1px solid #d1d9e1;
   box-shadow: 0 1px 2px rgba(0,0,0,0.05);
   font-size: 0.85em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.status-section h4 {
+  margin-top: 0;
+  margin-bottom: 4px;
 }
 
 .status-section strong {
@@ -66,12 +75,12 @@ h4 {
 }
 
 .form-group {
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .form-group label {
   display: block;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
   font-weight: bold;
   font-size: 0.85em;
   color: #555;
@@ -81,7 +90,7 @@ h4 {
   display: flex;
   gap: 8px;
   align-items: flex-end;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .form-group-inline {
@@ -105,7 +114,7 @@ input[type="number"],
 input[type="password"],
 select {
   width: 100%;
-  padding: 7px;
+  padding: 5px 7px;
   border: 1px solid #ccc;
   border-radius: 3px;
   font-size: 0.9em;
@@ -120,15 +129,172 @@ select {
   appearance: menulist;
 }
 
-select#proxy-list-select {
-    width: 100%;
-    -moz-appearance: auto;
-    -webkit-appearance: auto;
-    appearance: auto;
+.drag-hint {
+  font-weight: normal;
+  font-size: 0.85em;
+  color: #888;
+}
+
+.proxy-list {
+  position: relative;
+  width: 100%;
+  height: 190px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid #ccc;
+  border-radius: 3px;
+  background-color: #ffffff;
+  box-sizing: border-box;
+  outline: none;
+  scrollbar-width: thin;
+}
+
+.proxy-list:focus {
+  border-color: #80bdff;
+  box-shadow: 0 0 0 2px rgba(0, 123, 255, 0.15);
+}
+
+.proxy-list-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: #888;
+  font-size: 0.88em;
+  font-style: italic;
+  user-select: none;
+}
+
+.proxy-list-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid #f0f2f5;
+  font-size: 0.9em;
+  line-height: 1.35;
+  color: #212529;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  background-color: #ffffff;
+  transition: background-color 0.1s ease;
+}
+
+.proxy-list-item:last-of-type {
+  border-bottom: none;
+}
+
+.proxy-list-item:hover:not(.selected):not(.dragging) {
+  background-color: #eef4fc;
+}
+
+.proxy-list-item.selected {
+  background-color: #007bff;
+  color: #ffffff;
+}
+
+.proxy-list-item.dragging {
+  opacity: 0.35;
+  background-color: #e9ecef;
+  color: #6c757d;
+}
+
+.drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 16px;
+  color: #9aa5b1;
+  cursor: grab;
+  touch-action: none;
+}
+
+.proxy-list-item:hover .drag-handle {
+  color: #5c6b7a;
+}
+
+.proxy-list-item.selected .drag-handle {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.proxy-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drop-indicator {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  background-color: #007bff;
+  border-radius: 1px;
+  pointer-events: none;
+  z-index: 10;
+  display: none;
+}
+
+.drop-indicator::before,
+.drop-indicator::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: #007bff;
+}
+
+.drop-indicator::before {
+  left: -2px;
+}
+
+.drop-indicator::after {
+  right: -2px;
+}
+
+.proxy-drag-ghost {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 0.9em;
+  line-height: 1.35;
+  border: 1px solid #007bff;
+  border-radius: 3px;
+  background-color: #ffffff;
+  color: #212529;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  opacity: 0.95;
+  box-sizing: border-box;
+}
+
+.proxy-drag-ghost.selected {
+  background-color: #007bff;
+  color: #ffffff;
+}
+
+.proxy-drag-ghost.selected .drag-handle {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+body.is-dragging,
+body.is-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 button, .button {
-  padding: 8px 12px;
+  padding: 6px 10px;
   background-color: #007bff;
   color: white;
   border: none;
@@ -150,7 +316,7 @@ button:hover, .button:hover {
 .form-actions {
     display: flex;
     gap: 6px;
-    margin-top: 12px;
+    margin-top: 8px;
 }
 
 .form-actions button {
@@ -198,7 +364,7 @@ button.compact-button {
 .form-actions.site-specific {
     margin-top: 5px;
     border-top: 1px dashed #ced4da;
-    padding-top: 8px;
+    padding-top: 6px;
 }
 
 .site-action {
@@ -215,11 +381,6 @@ button.compact-button {
     font-style: italic;
 }
 
-#proxy-list-select option:checked {
-    background-color: #007bff !important;
-    color: white !important;
-}
-
 hr {
     border: 0;
     height: 1px;
@@ -230,11 +391,7 @@ hr {
 hr.dashed {
     background: none;
     border-top: 1px dashed #ced4da;
-    margin: 10px 0;
-}
-
-#paste-proxy-url {
-    margin-bottom: 8px;
+    margin: 6px 0;
 }
 
 /* Styles for settings screen */

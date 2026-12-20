@@ -63,19 +63,23 @@ export async function setSiteSpecificProxy(targetDomain, proxyAddress) {
     throw new Error('Local proxy address is required for site-specific mode.');
   }
 
+  const normalizedDomain = String(targetDomain || '').trim().toLowerCase().replace(/^www\./, '');
+  if (!normalizedDomain) {
+    throw new Error('Target domain is required for site-specific mode.');
+  }
+
+  const [host, portStr] = String(proxyAddress).trim().split(':');
+  const port = Number(portStr);
+  if (!host || !/^\d+$/.test(portStr || '') || port < 1 || port > 65535) {
+    throw new Error(`Invalid local proxy address: ${proxyAddress}`);
+  }
+  const safeProxyDirective = `PROXY ${host}:${port}`;
+
   const pacScript = `function FindProxyForURL(url, host) {
-    // Convert hostname to lowercase
-    host = host.toLowerCase();
-    
-    // Remove any www. prefix
-    host = host.replace(/^www\\./, '');
-    
-    // Check if the host matches the target domain or is a subdomain
-    if (host === "${targetDomain}" || host.endsWith(".${targetDomain}")) {
-      return "PROXY ${proxyAddress}";
+    host = host.toLowerCase().replace(/^www\\./, '');
+    if (host === ${JSON.stringify(normalizedDomain)} || host.endsWith(${JSON.stringify('.' + normalizedDomain)})) {
+      return ${JSON.stringify(safeProxyDirective)};
     }
-    
-    // For all other hosts, use direct connection
     return "DIRECT";
   }`;
 

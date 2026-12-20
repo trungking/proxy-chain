@@ -6,6 +6,7 @@ import { getProxyStatus, saveProxyStatus } from '../utils/storage.js';
 import { getNodeAppStatus, configureNodeAppProxy } from '../utils/nodeApi.js';
 import { setChromeProxy, setSiteSpecificProxy, clearChromeProxy } from '../utils/proxyManager.js';
 import { getInstanceId } from '../utils/instanceId.js';
+import { updateBadgeForCurrentTab } from '../utils/badgeManager.js';
 
 export async function handleStartup() {
   console.log('Extension started up.');
@@ -42,13 +43,15 @@ export async function handleStartup() {
       );
     } else {
       // Ensure proxy is cleared if not supposed to be connected
-      clearChromeProxy();
+      await clearChromeProxy();
       await saveProxyStatus('disconnected', null, false, null, null);
     }
   } catch (error) {
     console.error('Error during startup processing:', error);
     // Failsafe: clear proxy settings on error
-    clearChromeProxy();
+    await clearChromeProxy().catch(() => {});
+  } finally {
+    await updateBadgeForCurrentTab();
   }
 }
 
@@ -79,7 +82,11 @@ export function setupStartupHandlers() {
   chrome.runtime.onStartup.addListener(handleStartup);
   chrome.runtime.onInstalled.addListener(handleStartup);
 
-  chrome.alarms.create('checkNodeAppStatus', { periodInMinutes: 1 });
+  chrome.alarms.get('checkNodeAppStatus', (existingAlarm) => {
+    if (!existingAlarm) {
+      chrome.alarms.create('checkNodeAppStatus', { periodInMinutes: 1 });
+    }
+  });
 
   chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name === 'checkNodeAppStatus') {

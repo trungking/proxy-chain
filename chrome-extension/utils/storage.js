@@ -47,10 +47,14 @@ export async function safeLocalStorage(operation, data = null, defaultValue = nu
 
 export async function getStoredBypassList() {
   const defaultList = ["localhost", "127.0.0.1", "<local>"];
-  const result = await safeSyncStorage('get', { bypassList: defaultList }, { bypassList: defaultList });
+  const syncPref = await safeLocalStorage('get', { syncEnabled: true }, { syncEnabled: true });
+  const useSync = syncPref ? syncPref.syncEnabled !== false : true;
+  const result = useSync
+    ? await safeSyncStorage('get', { bypassList: defaultList }, { bypassList: defaultList })
+    : await safeLocalStorage('get', { bypassList: defaultList }, { bypassList: defaultList });
   
   // Ensure default localhost/127.0.0.1/<local> are there if list is empty or not well-formed
-  let list = Array.isArray(result.bypassList) ? result.bypassList : [];
+  let list = Array.isArray(result?.bypassList) ? [...result.bypassList] : [];
   if (!list.includes("localhost")) list.unshift("localhost");
   if (!list.includes("127.0.0.1")) list.unshift("127.0.0.1");
   if (!list.includes("<local>")) list.unshift("<local>");
